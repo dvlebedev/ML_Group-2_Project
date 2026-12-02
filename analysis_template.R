@@ -70,7 +70,7 @@ folds |>
 # not used until the final model is chosen, otherwise our choices could be
 # influenced by the 2026 data (data leakage).
 
-# The template only creates the analysis set, so here i saves the 2026
+# The template only creates the analysis set, so here i saved the 2026
 # assessment set for later use.
 assessment_set <- testing(split)
 
