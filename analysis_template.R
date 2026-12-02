@@ -359,11 +359,16 @@ gain_logistic |>
        subtitle = "Dotted line: depth of 100 contacts in 2026; dashed: random") +
   theme_bw()
 
-# We use the probabilities in the EV formula, so they have to be realistic.
-# Here we compare predicted vs actual churn, closer to the line is better
+# The plan only contacts customers with a positive EV (m * p * 0.3 - 5000).
+# If p is too high, customers who actually cost money end up in the plan and
+# the total value looks better than it really is.Log loss checks this per year: the lower, the better.
 cv_pred_logistic |>
   group_by(validation_year) |>
   mn_log_loss(churn, .pred_churned)
+
+#Calibration plot: customers are split into 10 groups by predicted churn
+# probability. For each group we compare the predicted churn with the actual
+# churn. Points close to the dashed line mean the probabilities are realistic.
 
 cv_pred_logistic |>
   mutate(decile = ntile(.pred_churned, 10)) |>
