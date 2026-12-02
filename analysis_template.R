@@ -317,6 +317,81 @@ cv_results_logistic <-
 cv_results_logistic |> 
   collect_metrics()
 
+# Fabapalooza can only contact 100 customers, this is that share for 2026
+target_depth <- 100 / nrow(assessment_set)
+target_depth
+
+# Get the CV predictions and add the year of each fold
+cv_pred_logistic <-
+  cv_results_logistic |>
+  collect_predictions() |>
+  mutate(validation_year = analysis_set$year[.row])
+
+# How many of the churners do we find if we contact the top 100?
+# If we picked customers randomly we would find about 8%
+gain_logistic <-
+  cv_pred_logistic |>
+  group_by(validation_year) |>
+  gain_curve(churn, .pred_churned)
+
+gain_logistic |>
+  filter(.percent_tested >= 100 * target_depth) |>
+  slice_head(n = 1) |>
+  summarise(percent_tested = .percent_tested,
+            percent_churners_found = .percent_found) |>
+  mutate(lift = percent_churners_found / percent_tested)
+
+gain_logistic |>
+  ungroup() |>
+  mutate(validation_year = factor(validation_year)) |>
+  ggplot(aes(x = .percent_tested, y = .percent_found,
+             colour = validation_year)) +
+  geom_line() +
+  geom_abline(linetype = "dashed") +
+  geom_vline(xintercept = 100 * target_depth, linetype = "dotted") +
+  scale_colour_manual(values = pal) +
+  labs(x = "Targeting depth k/n (%)", y = "Churners found (%)",
+       colour = "Validation year",
+       title = "Baseline logistic regression: gain curves per CV fold",
+       subtitle = "Dotted line: depth of 100 contacts in 2026; dashed: random") +
+  theme_bw()
+
+# We use the probabilities in the EV formula, so they have to be realistic.
+# Here we compare predicted vs actual churn, closer to the line is better
+cv_pred_logistic |>
+  group_by(validation_year) |>
+  mn_log_loss(churn, .pred_churned)
+
+cv_pred_logistic |>
+  mutate(decile = ntile(.pred_churned, 10)) |>
+  group_by(decile) |>
+  summarise(n = n(),
+            mean_predicted = mean(.pred_churned),
+            observed_rate  = mean(churn == "churned")) |>
+  ggplot(aes(x = mean_predicted, y = observed_rate)) +
+  geom_abline(linetype = "dashed") +
+  geom_line(colour = pal[5]) +
+  geom_point(colour = pal[5], size = 2) +
+  coord_equal(xlim = c(0, 0.8), ylim = c(0, 0.8)) +
+  labs(x = "Mean predicted churn probability (decile)",
+       y = "Observed churn rate",
+       title = "Baseline logistic regression: calibration (all CV folds)",
+       subtitle = "Dashed line: perfect calibration") +
+  theme_bw()
+
+# Fit the baseline on the whole analysis set to look at the coefficients.
+# Note:: glm predicts "renewed", so positive = less churn.
+# tenure is NA because it is the same info as year and year_acquired (see 4. from data prep)
+fit_logistic_analysis <-
+  wf_logistic |>
+  fit(data = analysis_set)
+
+fit_logistic_analysis |>
+  extract_fit_parsnip() |>
+  tidy() |>
+  arrange(p.value) |>
+  print(n = Inf)
+
 
 #########################################################################
 # TODO: Develop and tune the candidate workflows with the cross-validation
