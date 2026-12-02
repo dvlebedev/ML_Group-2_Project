@@ -330,7 +330,7 @@ cv_pred_logistic <-
   collect_predictions() |>
   mutate(validation_year = analysis_set$year[.row])
 
-# How many of the churners do we find if we contact the top 100?
+# How many of the churners do we find if we contact the top 100:
 # If we picked customers randomly we would find about 8.1%
 gain_logistic <-
   cv_pred_logistic |>
