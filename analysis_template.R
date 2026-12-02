@@ -69,11 +69,8 @@ folds |>
 # We only look at the analysis set (2016-2025) here. The 2026 outcomes are
 # not used until the final model is chosen, otherwise our choices could be
 # influenced by the 2026 data (data leakage).
-#
-# skimr and corrplot are needed for this part. If they are not installed:
-# install.packages(c("skimr", "corrplot"))
 
-# The template only creates the analysis set, so this saves the 2026
+# The template only creates the analysis set, so here i saves the 2026
 # assessment set for later use.
 assessment_set <- testing(split)
 
@@ -157,7 +154,135 @@ analysis_set |>
   summarise(across(everything(), sd))
 
 ###################################################################
-#EDA
+#EDA (1-6)
+#EDA is used to understand the data and for the presentation. 
+
+# 1. Churn Rate per year
+# The first years have few customers and more churn. From 2018 onwards the
+# churn rate stays roughly between 29% and 36%.
+churn_by_year <-
+  analysis_set |>
+  group_by(year) |>
+  summarise(n = n(), churn_rate = mean(churn == "churned"))
+churn_by_year
+
+ggplot(churn_by_year, aes(x = year, y = churn_rate)) +
+  geom_line(colour = pal[2]) +
+  geom_point(aes(size = n), colour = pal[2]) +
+  scale_x_continuous(breaks = 2016:2025) +
+  scale_y_continuous(limits = c(0, 0.5)) +
+  labs(x = "Contract year", y = "Churn rate", size = "Customers",
+       title = "Churn rate per contract year (analysis set)") +
+  theme_bw()
+
+# 2. Churn rate per tenure
+# Customers in their first year churn a lot more (about 40%) than customers
+# who have been around longer (about 20-26%).
+churn_by_tenure <-
+  analysis_set |>
+  group_by(tenure) |>
+  summarise(n = n(), churn_rate = mean(churn == "churned"))
+churn_by_tenure
+
+ggplot(churn_by_tenure, aes(x = factor(tenure), y = churn_rate)) +
+  geom_col(fill = pal[1]) +
+  geom_text(aes(label = str_c("n=", n)), vjust = -0.4, size = 3) +
+  labs(x = "Tenure (years as customer)", y = "Churn rate",
+       title = "Churn rate by tenure") +
+  theme_bw()
+
+# 3. Categorical variables
+# Sector B and C churn more than sector A, region W churns less than the other
+# regions, and large companies churn the most. The referred and premium groups
+# are small, so we should not read too much into those differences.
+churn_by_category <-
+  analysis_set |>
+  select(churn, sector, referred, premium, region, size) |>
+  mutate(across(-churn, as.character)) |>
+  pivot_longer(-churn, names_to = "variable", values_to = "level") |>
+  group_by(variable, level) |>
+  summarise(n = n(), churn_rate = mean(churn == "churned"), .groups = "drop")
+churn_by_category
+
+ggplot(churn_by_category, aes(x = level, y = churn_rate)) +
+  geom_col(fill = pal[4]) +
+  geom_hline(yintercept = mean(analysis_set$churn == "churned"),
+             linetype = "dashed") +
+  geom_text(aes(label = str_c("n=", n)), vjust = -0.4, size = 3) +
+  facet_wrap(~variable, scales = "free_x") +
+  scale_y_continuous(limits = c(0, 0.55)) +
+  labs(x = NULL, y = "Churn rate",
+       title = "Churn rate by categorical predictor",
+       subtitle = "Dashed line: overall churn rate in the analysis set") +
+  theme_bw()
+
+# 4. Spend and company age
+# Churners usually have lower spend and prev_spend. Spend is very skewed, so
+# we plot it on a log scale. New customers are left out of the prev_spend
+# plot because their prev_spend is 0.
+#spend
+analysis_set |>
+  select(churn, spend, prev_spend) |>
+  pivot_longer(-churn) |>
+  filter(value > 0) |>
+  ggplot(aes(x = value, fill = churn)) +
+  geom_density(alpha = 0.5) +
+  facet_wrap(~name) +
+  scale_x_log10() +
+  scale_fill_manual(values = pal) +
+  labs(x = "EUR (log scale)", y = "Density",
+       title = "Contracted revenue by churn status",
+       subtitle = "prev_spend excludes first-year customers (prev_spend = 0)") +
+  theme_bw()
+#company age by churn status
+ggplot(analysis_set, aes(x = churn, y = co_age, fill = churn)) +
+  geom_boxplot(alpha = 0.5) +
+  scale_fill_manual(values = pal) +
+  labs(x = NULL, y = "Company age (years)",
+       title = "Company age by churn status") +
+  theme_bw() +
+  theme(legend.position = "none")
+
+# 5. How does each variable rank churners on its own?
+# ROC AUC per numeric variable. An AUC below 0.5 means that higher values go
+# together with less churn, so we also show the AUC the other way around.
+# spend, prev_spend and tenure come out on top; every X_ variable on its own
+# stays below 0.55.
+univariate_auc <-
+  analysis_set |>
+  select(churn, year, tenure, co_age, spend, prev_spend, X_1:X_30) |>
+  pivot_longer(-churn, names_to = "predictor") |>
+  group_by(predictor) |>
+  roc_auc(churn, value) |>
+  transmute(predictor,
+            auc = .estimate,
+            auc_either_direction = case_when(.estimate > 0.5 ~ .estimate,
+                                             TRUE ~ 1 - .estimate),
+            direction = case_when(.estimate > 0.5 ~ "higher = more churn",
+                                  TRUE ~ "higher = less churn")) |>
+  arrange(desc(auc_either_direction))
+univariate_auc
+
+univariate_auc |>
+  slice_head(n = 15) |>
+  ggplot(aes(x = auc_either_direction,
+             y = fct_reorder(predictor, auc_either_direction),
+             colour = direction)) +
+  geom_point(size = 2.5) +
+  geom_vline(xintercept = 0.5, linetype = "dashed") +
+  scale_colour_manual(values = pal[c(5, 3)]) +
+  labs(x = "ROC AUC of the predictor on its own", y = NULL, colour = NULL,
+       title = "Top 15 numeric predictors by univariate ROC AUC") +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+# 6. correlation
+# year, year_acquired and tenure are strongly related, and so
+# are spend and prev_spend. The X_ variables are barely correlated with eachother.
+analysis_set |>
+  select(year, year_acquired, tenure, co_age, spend, prev_spend, X_1:X_30) |>
+  cor() |>
+  corrplot::corrplot(type = "upper", diag = FALSE, tl.cex = 0.6)
 
 ##########################################################################
 #logistic regression
