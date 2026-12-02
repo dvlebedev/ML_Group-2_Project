@@ -288,7 +288,7 @@ analysis_set |>
   corrplot::corrplot(type = "upper", diag = FALSE, tl.cex = 0.6)
 
 ##########################################################################
-#logistic regression
+#LOGISTIC REGRESSION
 # Define an unregularized logistic regression workflow as the baseline.
 wf_logistic <-
   workflow() |> 
