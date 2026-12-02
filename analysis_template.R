@@ -177,7 +177,10 @@ ggplot(churn_by_year, aes(x = year, y = churn_rate)) +
 
 # 2. Churn rate per tenure
 # Customers in their first year churn a lot more (about 40%) than customers
-# who have been around longer (about 20-26%).
+# who have been around longer: about 26% in year 2 and roughly 18-22% from
+# year 3 onwards. From tenure 8 onwards the groups are very small (n = 40,
+# 16 and 5), so those churn rates are a bit unreliable. The 0% at tenure 9 is
+# based on only 16 customers.
 churn_by_tenure <-
   analysis_set |>
   group_by(tenure) |>
@@ -328,7 +331,7 @@ cv_pred_logistic <-
   mutate(validation_year = analysis_set$year[.row])
 
 # How many of the churners do we find if we contact the top 100?
-# If we picked customers randomly we would find about 8%
+# If we picked customers randomly we would find about 8.1%
 gain_logistic <-
   cv_pred_logistic |>
   group_by(validation_year) |>
