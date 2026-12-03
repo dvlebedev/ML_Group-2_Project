@@ -1,12 +1,30 @@
+##### -------------------------------------------------------------------------------------
+##### ----------------------------- Part 0: Set up [Dr. Roos] -----------------------------
+##### -------------------------------------------------------------------------------------
+
 # Load packages
 library(tidyverse)
 library(tidymodels)
 
-# Denis can edit this
+# You may need to install this package:
+# install.packages("corrplot")
+library(corrplot)
 
 # You may need to install this package:
 # install.packages("timetk")
 library(timetk)
+
+# You may need to install this package:
+# install.packages(c("xgboost", "ranger"))
+# install.packages(
+#   "vip",
+#    repos = c(
+#      "https://bgreenwell.r-universe.dev",
+#      "https://cloud.r-project.org"
+#    )
+#  )
+
+library(vip)
 
 # Load customer data
 load('customers.RData')
@@ -64,13 +82,15 @@ folds |>
   pivot_wider(names_from = role, values_from = date_range) |> 
   rename(validation = testing)
 
-##########################################################################
-# DATA PREPARATION
+##### -------------------------------------------------------------------------------------
+##### ----------------------------- Part 1.1: Data Prep [Ryan] ----------------------------
+##### -------------------------------------------------------------------------------------
+
 # We only look at the analysis set (2016-2025) here. The 2026 outcomes are
 # not used until the final model is chosen, otherwise our choices could be
 # influenced by the 2026 data (data leakage).
 
-# The template only creates the analysis set, so here i saved the 2026
+# The template only creates the analysis set, so here I saved the 2026
 # assessment set for later use.
 assessment_set <- testing(split)
 
@@ -287,8 +307,11 @@ analysis_set |>
   cor() |>
   corrplot::corrplot(type = "upper", diag = FALSE, tl.cex = 0.6)
 
-##########################################################################
-#LOGISTIC REGRESSION
+
+##### -------------------------------------------------------------------------------------
+##### -------------------------- Part 1.2: Logistic Regression [Ryan] ---------------------
+##### -------------------------------------------------------------------------------------
+
 # Define an unregularized logistic regression workflow as the baseline.
 wf_logistic <-
   workflow() |> 
@@ -361,7 +384,8 @@ gain_logistic |>
 
 # The plan only contacts customers with a positive EV (m * p * 0.3 - 5000).
 # If p is too high, customers who actually cost money end up in the plan and
-# the total value looks better than it really is.Log loss checks this per year: the lower, the better.
+# the total value looks better than it really is. 
+# Log loss checks this per year: the lower, the better.
 cv_pred_logistic |>
   group_by(validation_year) |>
   mn_log_loss(churn, .pred_churned)
@@ -400,6 +424,313 @@ fit_logistic_analysis |>
   arrange(p.value) |>
   print(n = Inf)
 
+##### -------------------------------------------------------------------------------------
+##### ---------------------------- Part 2.1: Boosted Trees [Denis] ------------------------
+##### -------------------------------------------------------------------------------------
+
+##### 2.1.1 Setting up the functional environment for boosted class. trees ----------------
+
+# The retention plan uses p directly in EV = m * p * 0.3 - 5000, so
+# we need probabilities that rank customers well and realistic. Log loss
+# checks both at once (lower = better), so that's what we tune and select on.
+# It's listed first because tune uses the first metric as the default.
+# roc_auc is there for ranking, and the rest are the same ones Ryan used for the
+# baseline so we can compare like for like.
+tree_metrics <- metric_set(mn_log_loss, roc_auc, accuracy, recall, precision,
+                           kap, bal_accuracy, f_meas)
+
+# Same metadata as the baseline, two changes:
+# * We drop year and year_acquired. Trees can't extrapolate: every validation
+#   year (and 2026) is later than anything in training, so the trees would
+#   just treat it as "the last year we saw". Tenure already carries the
+#   useful part (how long someone has been a customer).
+# * size becomes a simple 1-2-3 score (Small < Medium < Large). That's more
+#   natural for a tree than the linear/quadratic terms the baseline gets.
+rec_trees <-
+  recipe(formula = churn ~ ., data = analysis_set) |>
+  update_role(id, value_if_retained, .resample_date,
+              new_role = 'metadata') |>
+  step_rm(year, year_acquired) |>
+  step_ordinalscore(size)
+
+# xgboost only takes numbers, so here the factors become 0/1 columns
+rec_xgb <-
+  rec_trees |>
+  step_dummy(all_nominal_predictors(), one_hot = TRUE) |>
+  step_zv(all_predictors())
+
+# tuning helper function
+get_cv_preds <- function(tune_results, params, model_name) {
+  tune_results |>
+    collect_predictions(parameters = params) |>
+    mutate(validation_year = analysis_set$year[.row],
+           model = model_name)}
+
+##### 2.1.2 Model Specification setting ---------------------------------------------------
+
+boost_tree(trees = tune(),
+             learn_rate = tune(),
+             tree_depth = tune(),
+             min_n = tune()) |>
+  set_engine('xgboost', nthread = 1) |>
+  set_mode('classification')
+
+wf_xgb <-
+  workflow() |>
+  add_recipe(rec_xgb) |>
+  add_model(spec_xgb)
+
+##### 2.1.3 Tuning ------------------------------------------------------------------------
+
+xgb_params <-
+  wf_xgb |>
+  extract_parameter_set_dials() |>
+  update(trees = trees(range = c(50, 2000)),
+         learn_rate = learn_rate(range = c(-3, -1)),  # 0.001 to 0.1
+         tree_depth = tree_depth(range = c(1, 6)),
+         min_n = min_n(range = c(5, 60)))
+
+set.seed(2101)
+xgb_grid <- grid_space_filling(xgb_params, size = 25)
+
+set.seed(2102)
+cv_results_xgb_grid <-
+  wf_xgb |>
+  tune_grid(folds,
+            grid = xgb_grid,
+            metrics = tree_metrics,
+            control = control_grid(save_pred = TRUE,
+                                   parallel_over = 'resamples'))
+
+# Bayesian search on top of the grid: 20 more candidates, stops early if
+# 10 in a row don't improve log loss.
+set.seed(2103)
+cv_results_xgb <-
+  wf_xgb |>
+  tune_bayes(folds,
+             initial = cv_results_xgb_grid,
+             param_info = xgb_params,
+             iter = 20,
+             metrics = tree_metrics,
+             control = control_bayes(no_improve = 10,
+                                     save_pred = TRUE,
+                                     parallel_over = 'resamples'))
+
+##### 2.1.4 Tuning Visualization -----------------------------------------------------------
+
+##### 2.1.4.1 Functional set-up (can run as a single chunk, don't pay attention here)
+xgb_metrics <-
+  cv_results_xgb |>
+  collect_metrics()
+
+xgb_metrics_long <-
+  cv_results_xgb |>
+  collect_metrics() |>
+  filter(.metric %in% c('mn_log_loss', 'roc_auc', 'accuracy')) |>
+  mutate(learn_rate = log10(learn_rate)) |>
+  pivot_longer(c(trees, min_n, tree_depth, learn_rate),
+               names_to = 'parameter', values_to = 'value') |>
+  mutate(parameter = factor(parameter,
+                            levels = c('trees', 'min_n', 'tree_depth', 'learn_rate'),
+                            labels = c('# of trees', 'min node size (min_n)',
+                                       'tree depth', 'log10(learning rate)')))
+
+xgb_one_se <-
+  cv_results_xgb |>
+  collect_metrics() |>
+  filter(.metric == 'mn_log_loss') |>
+  slice_min(mean, n = 1, with_ties = FALSE) |>
+  mutate(cutoff = mean + std_err) |>
+  pull(cutoff)
+
+xgb_profile <-
+  xgb_metrics_long |>
+  group_by(parameter, .metric) |>
+  mutate(bin = if (first(parameter) == 'tree depth') value else ntile(value, 5)) |>
+  group_by(parameter, .metric, bin) |>
+  mutate(x = median(value)) |>
+  # best = lowest log loss, highest AUC / accuracy
+  slice_max(if_else(.metric == 'mn_log_loss', -mean, mean),
+            n = 1, with_ties = FALSE) |>
+  ungroup()
+
+plot_xgb_metric <- function(metric, y_label, title) {
+  xgb_profile |>
+    filter(.metric == metric) |>
+    ggplot(aes(x = x, y = mean,
+               ymin = mean - std_err, ymax = mean + std_err)) +
+    geom_line(colour = pal[5]) +
+    geom_pointrange(colour = pal[5], size = 0.3) +
+    facet_wrap(~ parameter, nrow = 1, scales = 'free_x') +
+    labs(x = NULL, y = paste(y_label, '(+- 1 SE)'), title = title,
+         caption = 'Each point: best candidate within that value/bin') +
+    theme_bw()}
+
+##### 2.1.4.2 Plots (migh be useful for presentation)
+
+# 2.1a: How log loss moves with each parameter. Each dot is one candidate.
+cv_results_xgb |>
+  autoplot(metric = 'mn_log_loss') +
+  labs(title = "Boosted trees: CV log loss per tuning parameter") +
+  theme_bw()
+
+# 2.1b: log loss vs. key hyperparam-s
+plot_xgb_metric('mn_log_loss', 'CV log loss',
+                'Boosted trees: CV log loss per tuning parameter') +
+  geom_hline(yintercept = xgb_one_se, linetype = 'dashed') +
+  labs(subtitle = 'Dashed line: best log loss + 1 SE (one-SE rule cut-off)')
+
+# 2.1c: ROC AUC vs. key hyperparam-s
+plot_xgb_metric('roc_auc', 'CV ROC AUC',
+                'Boosted trees: CV ROC AUC per tuning parameter')
+
+# 2.1d: Accuracy vs. key hyperparam-s
+plot_xgb_metric('accuracy', 'CV accuracy',
+                'Boosted trees: CV accuracy per tuning parameter') +
+  geom_hline(yintercept = mean(analysis_set$churn == 'renewed'),
+             linetype = 'dotted') +
+  labs(subtitle = 'Dotted line: accuracy of predicting "renewed" for everyone')
+
+# 2.1e: Final ranked list of candidate models after applying 1SE rule
+cv_results_xgb |>
+  collect_metrics() |>
+  filter(.metric == 'mn_log_loss', mean <= xgb_one_se) |>
+  arrange(tree_depth, trees) |>
+  select(tree_depth, trees, learn_rate, min_n,
+         log_loss = mean, std_err, .config)
+
+##### 2.1.5 Picking the final setting ------------------------------------------------------
+
+# 1SE rule: take the simplest model whose log loss is within 1 SE of the best one.
+# "Simplest" here = shallowest trees, then fewest trees. With only 6 folds the SE is rough,
+# but it stops us from chasing a tiny meaningless improvement.
+best_xgb <-
+  cv_results_xgb |>
+  select_by_one_std_err(tree_depth, trees, metric = 'mn_log_loss')
+best_xgb
+
+# CV metrics of the chosen settings
+cv_results_xgb |>
+  collect_metrics() |>
+  filter(.config == best_xgb$.config)
+
+cv_pred_xgb <- get_cv_preds(cv_results_xgb, best_xgb, "Boosted trees")
+
+##### 2.1.5 Full analysis set fit + variable importance ------------------------------------
+
+fit_xgb_analysis <-
+  wf_xgb |>
+  finalize_workflow(best_xgb) |>
+  fit(data = analysis_set)
+
+fit_xgb_analysis |>
+  extract_fit_parsnip() |>
+  vip(num_features = 15, plot_args = list(fill = pal[2])) +
+  labs(title = "Boosted trees: top 15 predictors (gain)") +
+  theme_bw()
+
+
+##### -------------------------------------------------------------------------------------
+##### ---------------------------- Part 2.2: Random Forest [Denis] ------------------------
+##### -------------------------------------------------------------------------------------
+
+# Why a random forest as the third family: it combines trees in a totally
+# different way than boosting (averaging lots of deep, de-correlated trees
+# vs. adding small corrections one after another), it's robust and doesn't
+# need much tuning. So it's a good check on whether boosting is really
+# adding something.
+
+##### 2.2.1 Model Specification -----------------------------------------------------------
+
+spec_rf <-
+  rand_forest(mtry = tune(),
+              min_n = tune(),
+              trees = 1000) |>
+  set_engine('ranger', importance = 'permutation', num.threads = 1) |>
+  set_mode('classification')
+
+wf_rf <-
+  workflow() |>
+  add_recipe(rec_trees) |>
+  add_model(spec_rf)
+
+##### 2.2.2 Model Tuning -----------------------------------------------------------------
+
+rf_grid <- crossing(mtry  = c(2, 4, 6, 9, 13),
+                    min_n = c(5, 10, 20, 40, 80))
+
+set.seed(2201)
+cv_results_rf <-
+  wf_rf |>
+  tune_grid(folds,
+            grid = rf_grid,
+            metrics = tree_metrics,
+            control = control_grid(save_pred = TRUE,
+                                   parallel_over = 'resamples'))
+
+# Tuning results
+cv_results_rf |>
+  show_best(metric = 'mn_log_loss', n = 10)
+
+##### 2.2.3 Visualization ----------------------------------------------------------------
+
+cv_results_rf |>
+  collect_metrics() |>
+  filter(.metric == 'mn_log_loss') |>
+  ggplot(aes(x = mtry, y = mean, colour = factor(min_n))) +
+  geom_line() +
+  geom_point() +
+  scale_colour_manual(values = pal) +
+  labs(x = "mtry (predictors tried per split)", y = "CV log loss",
+       colour = "min_n",
+       title = "Random forest: CV log loss per tuning setting") +
+  theme_bw()
+
+cv_results_rf |>
+  collect_metrics() |>
+  filter(.metric %in% c('mn_log_loss', 'roc_auc', 'accuracy')) |>
+  ggplot(aes(x = mtry, y = mean,
+             ymin = mean - std_err, ymax = mean + std_err,
+             colour = factor(min_n))) +
+  geom_line(position = position_dodge(width = 1)) +
+  geom_pointrange(size = 0.2, position = position_dodge(width = 1)) +
+  facet_wrap(~ .metric, ncol = 1, scales = 'free_y') +
+  scale_colour_manual(values = pal) +
+  labs(x = "mtry (predictors tried per split)", y = "CV mean +- 1 SE",
+       colour = "min_n",
+       title = "Random forest: CV metrics per tuning setting") +
+  theme_bw() +
+  theme(legend.position = 'bottom')
+
+##### 2.2.4 Picking the final setting -----------------------------------------------------
+
+# Same one-SE rule. Simplest for a forest = biggest nodes first (smoother trees), then 
+# smallest mtry.
+best_rf <-
+  cv_results_rf |>
+  select_by_one_std_err(desc(min_n), mtry, metric = 'mn_log_loss')
+best_rf
+
+cv_results_rf |>
+  collect_metrics() |>
+  filter(.config == best_rf$.config)
+
+cv_pred_rf <- get_cv_preds(cv_results_rf, best_rf, "Random forest")
+
+##### 2.2.5 Full analysis set fit + variable importance ------------------------------------
+
+set.seed(2202)
+fit_rf_analysis <-
+  wf_rf |>
+  finalize_workflow(best_rf) |>
+  fit(data = analysis_set)
+
+fit_rf_analysis |>
+  extract_fit_parsnip() |>
+  vip(num_features = 15, plot_args = list(fill = pal[2])) +
+  labs(title = "Random forest: top 15 predictors (permutation)") +
+  theme_bw()
+
 
 #########################################################################
 # TODO: Develop and tune the candidate workflows with the cross-validation
@@ -410,17 +741,9 @@ fit_logistic_analysis |>
 
 
 
-
-
-
 ########################################################################## 
 # TODO: Use the 2026 assessment data to demonstrate the retention-planning
 # procedure that Fabapalooza will apply after the course.
-
-
-
-
-#AAAA I WAS HERE AAAA
 
 
 
