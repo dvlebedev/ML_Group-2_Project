@@ -1531,7 +1531,7 @@ calibration_data <-
   assessment_predictions %>% 
   mutate(
     decile = ntile(.pred_churned, 10)
-  ) |>
+  ) %>%
   group_by(decile) %>% 
   summarise(
     customers = n(),
