@@ -35,6 +35,35 @@ load('customers.RData')
 future::plan(future::multisession(
   workers = max(1, parallel::detectCores() - 1)))
 
+# Core packages
+library(tidyverse)
+library(tidymodels)
+
+# Explicit tidymodels packages
+library(dials)
+library(broom)
+library(workflows)
+library(parsnip)
+library(recipes)
+library(tune)
+library(yardstick)
+library(rsample)
+
+# Data manipulation and visualization
+library(stringr)
+library(forcats)
+library(ggplot2)
+library(tidyr)
+library(dplyr)
+
+# Additional packages from original script
+library(corrplot)
+library(timetk)
+library(vip)
+
+# Parallel processing
+library(future)
+
 # Colorblind-safe palette:
 pal <- c("#E69F00", "#56B4E9", "#009E73", 
          "#0072B2", "#D55E00", "#CC79A7", "#F0E442")
@@ -333,7 +362,7 @@ wf_logistic <-
 cv_results_logistic <- 
   wf_logistic |> 
   tune_grid(folds,
-            metrics = metric_set(roc_auc, recall, precision,
+            metrics = metric_set(mn_log_loss, roc_auc, recall, precision,
                                  kap, bal_accuracy, f_meas),
             control = control_grid(save_pred = TRUE, 
                                    parallel_over = 'resamples')) |> 
@@ -468,7 +497,8 @@ get_cv_preds <- function(tune_results, params, model_name) {
 
 ##### 2.1.2 Model Specification setting ---------------------------------------------------
 
-boost_tree(trees = tune(),
+spec_xgb <-
+  boost_tree(trees = tune(),
              learn_rate = tune(),
              tree_depth = tune(),
              min_n = tune()) |>
@@ -734,8 +764,529 @@ fit_rf_analysis |>
 
 #########################################################################
 # TODO: Develop and tune the candidate workflows with the cross-validation
-# folds. Select and lock one workflow before using the 2026 outcomes. Fit the
-# selected workflow to the complete analysis set, then assess its predictions
+# folds. Select and lock one workflow before using the 2026 outcomes. 
+
+##### M3: Model Evaluation and Comparison (Emily)------------------------------------
+
+# The purpose of this section is to compare the three candidate models:
+# 1. Logistic Regression (baseline model)
+# 2. XGBoost (boosted classification trees)
+# 3. Random Forest
+#
+# We evaluate the models based on:
+# - Log Loss: evaluates the quality of predicted probabilities (lower is better).
+# - ROC AUC: evaluates how well the model distinguishes churners from non-churners
+#            (higher is better).
+# - Gain Curve: shows the percentage of actual churners found at different
+#               targeting depths.
+# - Gain at Top 100: measures the percentage of all actual churners identified
+#                    by contacting the 100 highest-risk customers.
+# - Precision at Top 100: measures the percentage of contacted customers
+#                         who actually churned.
+# - Lift at Top 100: measures the improvement over random selection.
+#
+# All metrics are evaluated using the six time-ordered cross-validation folds.
+
+
+##### 3.1 Prepare Cross-validation Metrics -----------------------------------
+
+# Logistic Regression
+# Since Logistic Regression has no tuning parameters,
+# we use its full cross-validation results.
+
+logistic_summary <-
+  cv_results_logistic |>
+  collect_metrics() |>
+  filter(.metric %in% c("mn_log_loss", "roc_auc")) |>
+  mutate(model = "Logistic Regression")
+
+
+# XGBoost
+# Keep only the selected hyperparameter configuration.
+
+xgb_summary <-
+  cv_results_xgb |>
+  collect_metrics() |>
+  filter(
+    .config == best_xgb$.config,
+    .metric %in% c("mn_log_loss", "roc_auc")
+  ) |>
+  mutate(model = "XGBoost")
+
+
+# Random Forest
+# Keep only the selected hyperparameter configuration.
+
+rf_summary <-
+  cv_results_rf |>
+  collect_metrics() |>
+  filter(
+    .config == best_rf$.config,
+    .metric %in% c("mn_log_loss", "roc_auc")
+  ) |>
+  mutate(model = "Random Forest")
+
+
+# Combine the selected model results.
+
+cv_metrics_comparison <-
+  bind_rows(
+    logistic_summary,
+    xgb_summary,
+    rf_summary
+  ) |>
+  select(model, .metric, mean, std_err) |>
+  arrange(.metric, mean)
+
+
+# Display the cross-validation metrics.
+
+cv_metrics_comparison
+
+
+##### 3.2 Visualize CV Log Loss and ROC AUC -------------------------------
+
+# Prepare readable metric labels.
+
+cv_metrics_plot <-
+  cv_metrics_comparison |>
+  mutate(
+    metric = recode(
+      .metric,
+      mn_log_loss = "CV Log Loss",
+      roc_auc = "CV ROC AUC"
+    )
+  )
+
+
+# Compare the mean CV performance of the three models.
+# Error bars represent mean +/- one standard error.
+#
+# Log Loss: lower is better.
+# ROC AUC: higher is better.
+
+ggplot(
+  cv_metrics_plot,
+  aes(
+    x = model,
+    y = mean,
+    ymin = mean - std_err,
+    ymax = mean + std_err
+  )
+) +
+  geom_pointrange(
+    colour = pal[5],
+    size = 0.3
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_y"
+  ) +
+  coord_flip() +
+  labs(
+    x = NULL,
+    y = "Cross-validation mean (+/- 1 SE)",
+    title = "Model comparison: Log Loss and ROC AUC",
+    subtitle = "Selected model configurations across six CV folds"
+  ) +
+  theme_bw()
+
+
+##### 3.3 Prepare Gain Curves -----------------------------------------------
+
+# Calculate the targeting depth based on the 2026 assessment set.
+#
+# Fabapalooza can contact at most 100 customers.
+# This percentage represents the share of customers corresponding
+# to 100 contacts in the 2026 assessment set.
+#
+# It is used as a reference line on the gain curve.
+
+target_depth <- min(100 / nrow(assessment_set), 1)
+
+target_depth
+
+
+# Combine predictions from all three models.
+# Standardize model names to ensure consistency.
+
+cv_predictions_all <-
+  bind_rows(
+    cv_pred_logistic |>
+      mutate(model = "Logistic Regression"),
+    
+    cv_pred_xgb |>
+      mutate(model = "XGBoost"),
+    
+    cv_pred_rf |>
+      mutate(model = "Random Forest")
+  )
+
+
+# Check that all three models are included.
+
+cv_predictions_all |>
+  distinct(model)
+
+
+# Calculate gain curves separately for each model and validation year.
+#
+# gain_curve() ranks customers according to predicted churn probability.
+# The x-axis represents the percentage of customers contacted.
+# The y-axis represents the percentage of actual churners found.
+
+gain_all_models <-
+  cv_predictions_all |>
+  group_by(model, validation_year) |>
+  gain_curve(churn, .pred_churned)
+
+
+# Visualize the gain curves.
+#
+# Each panel represents one model.
+# Different colours represent different validation years.
+# The dashed diagonal line represents random selection.
+# The dotted vertical line represents the 2026 targeting depth.
+
+gain_all_models |>
+  ungroup() |>
+  mutate(validation_year = factor(validation_year)) |>
+  ggplot(
+    aes(
+      x = .percent_tested,
+      y = .percent_found,
+      colour = validation_year
+    )
+  ) +
+  geom_line() +
+  geom_abline(linetype = "dashed") +
+  geom_vline(
+    xintercept = 100 * target_depth,
+    linetype = "dotted"
+  ) +
+  facet_wrap(~ model, nrow = 1) +
+  scale_colour_manual(values = pal) +
+  labs(
+    x = "Targeting depth k/n (%)",
+    y = "Churners found (%)",
+    colour = "Validation year",
+    title = "Gain curves: comparison of three models",
+    subtitle = paste(
+      "Dotted line: targeting depth of 100 customers in 2026;",
+      "dashed line: random selection"
+    )
+  ) +
+  theme_bw() +
+  theme(
+    legend.position = "bottom"
+  )
+
+
+##### 3.4 Calculate Gain, Precision and Lift at Top 100 ----------------------
+
+# Simulate the business capacity constraint:
+# Fabapalooza can contact at most 100 customers.
+#
+# For each model and validation year:
+# 1. Rank customers by predicted churn probability.
+# 2. Select the 100 customers with the highest predicted churn risk.
+# 3. Count how many selected customers actually churned.
+# 4. Calculate Gain, Precision and Lift.
+#
+# Gain:
+# Percentage of all actual churners identified within the selected 100.
+#
+# Precision:
+# Percentage of the selected 100 customers who actually churned.
+#
+# Lift:
+# Improvement in Gain compared with random selection.
+#
+# If a validation fold has fewer than 100 customers,
+# all available customers will be selected.
+
+top100_validation <-
+  cv_predictions_all |>
+  group_by(model, validation_year) |>
+  arrange(
+    desc(.pred_churned),
+    .row,
+    .by_group = TRUE
+  ) |>
+  mutate(
+    total_customers = n(),
+    total_churners = sum(churn == "churned")
+  ) |>
+  slice_head(n = 100) |>
+  summarise(
+    customers_contacted = n(),
+    churners_found = sum(churn == "churned"),
+    total_churners = first(total_churners),
+    total_customers = first(total_customers),
+    
+    # Gain: percentage of all actual churners identified.
+    gain_top100 = if_else(
+      total_churners > 0,
+      churners_found / total_churners * 100,
+      NA_real_
+    ),
+    
+    # Precision: percentage of contacted customers who actually churned.
+    precision_top100 = if_else(
+      customers_contacted > 0,
+      churners_found / customers_contacted * 100,
+      NA_real_
+    ),
+    
+    # Targeting depth: percentage of all customers contacted.
+    targeting_depth =
+      customers_contacted / total_customers * 100,
+    
+    # Lift: improvement relative to random selection.
+    lift_top100 = if_else(
+      targeting_depth > 0,
+      gain_top100 / targeting_depth,
+      NA_real_
+    ),
+    
+    .groups = "drop"
+  )
+
+
+# Display results for each model and validation fold.
+
+top100_validation
+
+
+# Check the number of customers contacted and churners found.
+
+top100_validation |>
+  select(
+    model,
+    validation_year,
+    customers_contacted,
+    total_customers,
+    churners_found,
+    total_churners,
+    gain_top100,
+    precision_top100,
+    lift_top100
+  ) |>
+  arrange(model, validation_year)
+
+
+# Check whether each fold contains at least 100 customers.
+
+top100_validation |>
+  group_by(model) |>
+  summarise(
+    number_of_folds = n(),
+    minimum_customers_contacted = min(customers_contacted),
+    maximum_customers_contacted = max(customers_contacted),
+    .groups = "drop"
+  )
+
+
+##### 3.5 Summarise Gain, Precision and Lift across CV Folds ---------------
+
+# Calculate average targeting performance across validation folds.
+#
+# Gain: average percentage of actual churners identified.
+# Precision: average percentage of contacted customers who actually churned.
+# Lift: average improvement relative to random selection.
+#
+# Standard error indicates uncertainty around the average performance.
+
+gain_comparison <-
+  top100_validation |>
+  group_by(model) |>
+  summarise(
+    mean_gain_top100 =
+      mean(gain_top100, na.rm = TRUE),
+    
+    mean_precision_top100 =
+      mean(precision_top100, na.rm = TRUE),
+    
+    mean_lift_top100 =
+      mean(lift_top100, na.rm = TRUE),
+    
+    mean_targeting_depth =
+      mean(targeting_depth, na.rm = TRUE),
+    
+    std_err_gain =
+      sd(gain_top100, na.rm = TRUE) /
+      sqrt(sum(!is.na(gain_top100))),
+    
+    std_err_precision =
+      sd(precision_top100, na.rm = TRUE) /
+      sqrt(sum(!is.na(precision_top100))),
+    
+    std_err_lift =
+      sd(lift_top100, na.rm = TRUE) /
+      sqrt(sum(!is.na(lift_top100))),
+    
+    .groups = "drop"
+  ) |>
+  arrange(desc(mean_gain_top100))
+
+
+# Display the average Gain, Precision and Lift comparison.
+
+gain_comparison
+
+
+##### 3.6 Visualize Gain, Precision and Lift at Top 100 ---------------------
+
+# Prepare data for the combined point-range plot.
+
+gain_lift_plot_data <-
+  bind_rows(
+    gain_comparison |>
+      transmute(
+        model,
+        metric = "Gain at Top 100 (%)",
+        mean = mean_gain_top100,
+        std_err = std_err_gain
+      ),
+    
+    gain_comparison |>
+      transmute(
+        model,
+        metric = "Precision at Top 100 (%)",
+        mean = mean_precision_top100,
+        std_err = std_err_precision
+      ),
+    
+    gain_comparison |>
+      transmute(
+        model,
+        metric = "Lift at Top 100",
+        mean = mean_lift_top100,
+        std_err = std_err_lift
+      )
+  ) |>
+  mutate(
+    model = factor(
+      model,
+      levels = c(
+        "Random Forest",
+        "XGBoost",
+        "Logistic Regression"
+      )
+    )
+  )
+
+
+# Calculate random-selection reference lines.
+#
+# Gain baseline:
+# Expected Gain from random selection equals the targeting depth.
+#
+# Precision baseline:
+# Expected Precision from random selection equals the overall churn rate.
+#
+# Lift baseline:
+# Lift of random selection equals 1.
+
+reference_lines <-
+  tibble(
+    metric = c(
+      "Gain at Top 100 (%)",
+      "Precision at Top 100 (%)",
+      "Lift at Top 100"
+    ),
+    baseline = c(
+      mean(top100_validation$targeting_depth),
+      
+      mean(
+        top100_validation$total_churners /
+          top100_validation$total_customers * 100
+      ),
+      
+      1
+    )
+  )
+
+
+# Visualize Gain, Precision and Lift together.
+#
+# Points represent mean performance across CV folds.
+# Error bars represent mean +/- one standard error.
+# Dashed lines represent random-selection baselines.
+
+ggplot(
+  gain_lift_plot_data,
+  aes(
+    x = mean,
+    y = model,
+    xmin = mean - std_err,
+    xmax = mean + std_err
+  )
+) +
+  geom_vline(
+    data = reference_lines,
+    aes(xintercept = baseline),
+    linetype = "dashed",
+    inherit.aes = FALSE
+  ) +
+  geom_pointrange(
+    colour = pal[5],
+    size = 0.3
+  ) +
+  facet_wrap(
+    ~ metric,
+    scales = "free_x"
+  ) +
+  scale_x_continuous(
+    limits = c(0, NA),
+    expand = expansion(mult = c(0, 0.05))
+  ) +
+  labs(
+    x = NULL,
+    y = NULL,
+    title = "Model comparison: Gain, Precision and Lift at Top 100",
+    subtitle = "Mean across CV folds; error bars: +/- 1 SE"
+  ) +
+  theme_bw()
+
+
+##### 3.7 Final Model Comparison Table --------------------------------------
+
+# Combine the main model evaluation metrics:
+# - CV Log Loss
+# - CV ROC AUC
+# - Average Gain at Top 100
+# - Average Precision at Top 100
+# - Average Lift at Top 100
+
+final_model_comparison <-
+  cv_metrics_comparison |>
+  select(model, .metric, mean) |>
+  pivot_wider(
+    names_from = .metric,
+    values_from = mean
+  ) |>
+  left_join(
+    gain_comparison,
+    by = "model"
+  ) |>
+  select(
+    model,
+    cv_log_loss = mn_log_loss,
+    cv_roc_auc = roc_auc,
+    gain_top100 = mean_gain_top100,
+    precision_top100 = mean_precision_top100,
+    lift_top100 = mean_lift_top100
+  ) |>
+  arrange(cv_log_loss)
+
+
+# Display the final comparison table.
+
+final_model_comparison
+
+########################################################################## 
+# TODO: Fit the selected workflow to the complete analysis set, then assess its predictions
 # against the observed outcomes in the 2026 assessment set.
 
 
