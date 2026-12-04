@@ -1281,21 +1281,319 @@ final_model_comparison <-
   arrange(cv_log_loss)
 
 
-# Display the final comparison table.
+##### -------------------------------------------------------------------------------------
+##### ---------------------------- Part 4: Evaluating the final models [Melle] ------------
+##### -------------------------------------------------------------------------------------
 
+##### 4.1: Fit the selected workflows to the complete analysis set ------------------------------------
+
+#The workflows have been fit to the complete analysis set already by my colleagues:
+-
+fit_logistic_analysis #logistic regression fit to the full analysis set
+fit_xgb_analysis #boosted trees fit to the full analysis set
+fit_rf_analysis #random forest fit to full analysis set
+
+##### 4.2: Choose the final model fit ------------------------------------
+
+# Display the final comparison table.
 final_model_comparison
 
-########################################################################## 
-# TODO: Fit the selected workflow to the complete analysis set, then assess its predictions
-# against the observed outcomes in the 2026 assessment set.
+# Based on the cross-validation results, Random Forest is selected as the final model.
+# Although XGBoost achieved slightly stronger overall predictive performance—indicated by
+# lower log-loss and higher ROC-AUC—Random Forest performed better on the metrics most
+# aligned with the business objective.
+#
+# Fabapalooza's primary goal is to retain customers likely to churn, subject to a maximum
+# outreach capacity of 100 customers. Because Random Forest delivers higher gain, lift, and
+# precision for targeted outreach—with only a small trade-off in overall predictive metrics—it
+# is the preferred choice.
 
+final_fit <- fit_rf_analysis
+
+##### 4.3: Assess its predictions against the observed outcomes in the 2026 assessment set. ------------------------------------
+
+###### 4.3.1 Get the predictions  ------------------------------------
+
+#get the predictions of the final model on the assessment set
+assessment_predictions <- bind_cols( #bind the columns together
+  #get the actual values
+  assessment_set, 
+  #get the predicted values
+  predict(final_fit, #use final fitted model
+          new_data = assessment_set, #predict the assessment set
+          type = "prob"),
+  #same but with classes
+  predict(final_fit,
+          new_data = assessment_set,
+          type = "class")
+)
+
+#get the metrics on the assessment set
+assessment_predictions %>% 
+  select(churn, .pred_churned, .pred_renewed, .pred_class) %>% 
+  head()
+#this works correctly, now we can get some metrics
+
+######  4.3.2 Get some metrics ------------------------------------
+
+#probability based metrics
+probability_metrics <- bind_rows(
+  mn_log_loss(
+    assessment_predictions,
+    truth = churn,
+    .pred_churned
+  ),
+  roc_auc(
+    assessment_predictions,
+    truth = churn,
+    .pred_churned
+  ),
+  pr_auc(
+    assessment_predictions,
+    truth = churn,
+    .pred_churned
+  )
+)
+
+#class based metrics
+classification_metrics <- bind_rows(
+  accuracy(
+    assessment_predictions,
+    truth = churn,
+    estimate = .pred_class
+  ),
+  sens(
+    assessment_predictions,
+    truth = churn,
+    estimate = .pred_class,
+    event_level = "first"
+  ),
+  spec(
+    assessment_predictions,
+    truth = churn,
+    estimate = .pred_class,
+    event_level = "first"
+  ),
+  precision(
+    assessment_predictions,
+    truth = churn,
+    estimate = .pred_class,
+    event_level = "first"
+  ),
+  f_meas(
+    assessment_predictions,
+    truth = churn,
+    estimate = .pred_class,
+    event_level = "first"
+  ),
+  bal_accuracy(
+    assessment_predictions,
+    truth = churn,
+    estimate = .pred_class,
+    event_level = "first"
+  )
+)
+
+#sweet, now that that is done, combine them into one single container:
+
+assessment_metrics <- bind_rows(
+  probability_metrics,
+  classification_metrics
+)
+
+#actual churn rate from the assessment set
+assessment_predictions  %>% 
+  summarise(
+    total_customers = n(),
+    actual_churners = sum(churn == "churned"),
+    churn_rate = mean(churn == "churned") * 100
+  )
+
+##### 4.3.3 Interpret probability and classification metrics ------------------------------------
+
+
+
+#and view!
+probability_metrics
+#mean log-loss measures the probability calibration and confidence penalties. 
+#We compare the metric to a baseline that predicts the base churn rate for each model:
+churn_rate <- mean(assessment_set$churn == "churned")
+baseline_log_loss <- -(churn_rate * log(churn_rate) + (1 - churn_rate) * log(1 - churn_rate))
+churn_rate
+baseline_log_loss
+#because 0.512 is lower than 0.575, we beat the naïve bseline, meaning predicted probabilities add real signal
+#the ROC AUC states that there is a 73% chance the random forest assigns a higher churn probability to a customer
+#who actually churned than to a randomly selected renewer
+#The PR-AUC is precision of all recall levels for the minory churned class which has a chance of 26.2%.
+#The PR AUC of 0.489 is approximately 1.87 times the random baseline of 0.262, confirming a strong concentration of true churners among higher
+#risk predictions
+
+classification_metrics
+#accuracy is quite high due to renewed being the majority class
+#only about 1 in 5 actual churners are flagged correctly
+#precision states that 3 in 5 customers that are flagged as churned actually churn
+#but the model is excellent at identifying renewals (95%)
+#F1 score is the harmonic mean of precision and recall (sensitivity) for the positive class (churned)
+#Balanced accuracy is 57.8%, indicating that the model performs considerably better at identifying renewals than churners. 
+#This reflects the relatively low sensitivity of the model at the default 0.5 classification threshold.
+
+
+##### 4.4 Top-100 Targeting Performance ------------------------------------
+
+#of course we are most interested in the top 100 targeting performance.
+#the cv-comparison calculates gain, precision and lift at the top 100. So we should reproduce these
+#first we rank the 2026 customers by predicted churn possibility
+
+top100_assessment <-
+  assessment_predictions %>% 
+  arrange(desc(.pred_churned)) %>% 
+  slice_head(n = 100)
+
+#calculate metrics
+top100_metrics <-
+  assessment_predictions  %>% 
+  summarise(
+    total_customers = n(),
+    total_churners = sum(churn == "churned"),
+    
+    customers_contacted = min(100, n()),
+    
+    churners_found = sum(
+      top100_assessment$churn == "churned"
+    ),
+    
+    # Percentage of all actual churners identified
+    gain = if_else(
+      total_churners > 0,
+      churners_found / total_churners * 100,
+      NA_real_
+    ),
+    
+    # Percentage of contacted customers who actually churned
+    precision = churners_found / customers_contacted * 100,
+    
+    # Percentage of all customers contacted
+    targeting_depth = customers_contacted / total_customers * 100,
+    
+    # Improvement over random selection
+    lift = gain / targeting_depth
+  )
+
+top100_metrics
+#out of 1234 total customers and 323 actual churners, contacting the top 100 highest-risk customers with this final fitted model finds 58 churners
+#the targeting depth is 8.10%, meaning the 100 contacted customers represent 8.10% of the 1234 total customers
+#precision is 58%, so 58 out of the 100 customers we contact actually churn (compared to the overall random base churn rate of ~26.2%)
+#gain is 18.0%, meaning contacting these 100 customers captures 18.0% of all 323 churners in the dataset 
+#lift is 2.22, meaning we find 2.22 times as many churners as random selection of 100 customers.
+#overall, reaching out to just 8.1% of customers captures nearly 18% of all churners at more than double the random hit rate
+
+assessment_gain <-
+  assessment_predictions  %>% 
+  gain_curve(
+    truth = churn,
+    .pred_churned
+  )
+
+ggplot(
+  assessment_gain,
+  aes(
+    x = .percent_tested,
+    y = .percent_found
+  )
+) +
+  geom_line(
+    colour = pal[5],
+    linewidth = 1
+  ) +
+  geom_abline(
+    linetype = "dashed"
+  ) +
+  geom_vline(
+    xintercept = 100 / nrow(assessment_set) * 100,
+    linetype = "dotted"
+  ) +
+  labs(
+    x = "Percentage of customers targeted",
+    y = "Percentage of churners identified",
+    title = "Random Forest Gain Curve: 2026 Assessment Set",
+    subtitle = "Dotted line represents the 100-customer intervention capacity"
+  ) +
+  theme_bw()
+
+#this gain curve shows % of all churners captured against the % of customers targeted, where the dashed line = random targeting
+#dotted vertical line marks the 100-customer cap, which captures about 18% of churners (58 of 323) vs. ~8.1% at random
+#orange curve stays well above the random diagonal across all targeting depths, capturing circa 50% of churners by targeting around 25% of customers
+
+##### 4.5 Calibration ------------------------------------------------------
+
+# Calibration shows whether a model systematically overestimates or underestimates probability of churn
+calibration_data <-
+  assessment_predictions %>% 
+  mutate(
+    decile = ntile(.pred_churned, 10)
+  ) |>
+  group_by(decile) %>% 
+  summarise(
+    customers = n(),
+    mean_predicted = mean(.pred_churned),
+    observed_churn_rate = mean(churn == "churned"),
+    .groups = "drop"
+  )
+
+ggplot(
+  calibration_data,
+  aes(
+    x = mean_predicted,
+    y = observed_churn_rate
+  )
+) +
+  geom_abline(linetype = "dashed") +
+  geom_line(colour = pal[5]) +
+  geom_point(size = 2) +
+  coord_equal() +
+  labs(
+    x = "Mean predicted churn probability",
+    y = "Observed churn rate",
+    title = "Random Forest calibration: 2026 Assessment Set",
+    subtitle = "Dashed line represents perfect calibration"
+  ) +
+  theme_bw()
+
+#dashed line = perfect calibration
+#We observe that the model is pretty well-calibrated in the start, close to the line. For low observed churn rate the model overestimates churn, and for high
+#observed churn rate the model underestimates churn
+
+##### 4.6 Confusion Matrix -------------------------------------------------
+
+assesment_conf_mat <- conf_mat(
+  assessment_predictions,
+  truth = churn,
+  estimate = .pred_class
+)
+
+#the model misses quite a lot of actual churners with only 67 true positives and 256 false negatives. 
+#FOR CLASS INTERPRETATIONS LOOK UP! (SENSITIVITY, F1, ACCURACY ETC.)
+
+#make ROC curve
+roc_curve(
+  assessment_predictions,
+  truth = churn,
+  .pred_churned
+)  %>% 
+  autoplot() +
+  labs(
+    title = "Random Forest ROC Curve",
+    subtitle = "2026 Assessment Set"
+  ) +
+  theme_bw()
+
+#The curve plots sensitivity (recall) against 1-specificity, solidly discriminating above random chance. 
+#Climbing away quite steeply at first, and levelling off gradually..
 
 
 
 ########################################################################## 
 # TODO: Use the 2026 assessment data to demonstrate the retention-planning
 # procedure that Fabapalooza will apply after the course.
-
-
 
 
