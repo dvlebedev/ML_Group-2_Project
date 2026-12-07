@@ -64,6 +64,9 @@ library(vip)
 # Parallel processing
 library(future)
 
+# Bootstrapping
+library(purrr)
+
 # Colorblind-safe palette:
 pal <- c("#E69F00", "#56B4E9", "#009E73", 
          "#0072B2", "#D55E00", "#CC79A7", "#F0E442")
