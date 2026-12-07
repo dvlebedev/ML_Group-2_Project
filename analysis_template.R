@@ -1291,7 +1291,7 @@ final_model_comparison <-
 ##### 4.1: Fit the selected workflows to the complete analysis set ------------------------------------
 
 #The workflows have been fit to the complete analysis set already by my colleagues:
--
+
 fit_logistic_analysis #logistic regression fit to the full analysis set
 fit_xgb_analysis #boosted trees fit to the full analysis set
 fit_rf_analysis #random forest fit to full analysis set
@@ -1596,7 +1596,377 @@ roc_curve(
 
 
 ########################################################################## 
-# TODO: Use the 2026 assessment data to demonstrate the retention-planning
-# procedure that Fabapalooza will apply after the course.
+##### -------------------------------------------------------------------------------------
+##### ---------------------------- Part 5: Retention Plan [Ricardo] ------------------------
+##### -------------------------------------------------------------------------------------
 
+
+##### 5.1 Calculate expected incremental value --------------------------------------------
+
+# The final random forest model gives us the predicted churn probability
+# for each customer in the 2026 assessment set.
+# We now combine these probabilities with the estimated contribution margin
+# if the customer is retained.
+
+# Business assumptions given in the assignment:
+# Each retention effort costs EUR 5000.
+# 30% of contacted customers who would otherwise churn are retained.
+# Fabapalooza can contact a maximum of 100 customers.
+
+retention_cost <- 5000
+retention_success <- 0.30
+retention_capacity <- 100
+
+# Expected incremental value of contacting customer i:
+# EV = m * p * 0.3 - 5000
+# p = predicted probability of churn
+# m = estimated contribution margin if retained
+
+# We use the predicted probabilities, not the predicted classes or the
+# actual churn outcomes. The 0.5 classification threshold is therefore
+# not relevant for the retention plan.
+
+retention_candidates <-
+  assessment_predictions |>
+  select(id, .pred_churned, value_if_retained) |>
+  mutate(
+    expected_retention_probability = .pred_churned * retention_success,
+    expected_gross_value =
+      expected_retention_probability * value_if_retained,
+    expected_value = expected_gross_value - retention_cost
+  ) |>
+  arrange(desc(expected_value), id)
+
+# Check that we have one observation per customer, valid probabilities
+# and no missing values in the variables used for the retention plan.
+
+stopifnot(
+  n_distinct(retention_candidates$id) == nrow(retention_candidates),
+  all(is.finite(retention_candidates$.pred_churned)),
+  all(retention_candidates$.pred_churned >= 0),
+  all(retention_candidates$.pred_churned <= 1),
+  all(is.finite(retention_candidates$value_if_retained))
+)
+
+# Overview of the calculated expected values
+retention_candidates |>
+  head(10)
+
+
+##### 5.2 Select customers for the retention plan ------------------------------------------
+
+# We rank customers by expected incremental value rather than just their
+# predicted churn probability, since the contribution margin differs
+# between customers.
+
+# First check how many customers have a positive expected value.
+retention_candidates |>
+  summarise(
+    total_customers = n(),
+    positive_ev_customers = sum(expected_value > 0),
+    non_positive_ev_customers = sum(expected_value <= 0)
+  )
+
+# Only contact customers with a positive expected value.
+# If more than 100 customers have a positive expected value, we select
+# the 100 customers with the highest expected value.
+# If fewer than 100 customers have a positive expected value, we do not
+# use the full capacity, since contacting additional customers would
+# reduce the total expected value.
+
+retention_plan <-
+  retention_candidates |>
+  filter(expected_value > 0) |>
+  slice_head(n = retention_capacity) |>
+  mutate(rank = row_number()) |>
+  select(rank, everything())
+
+# Display the customers selected for the retention plan.
+retention_plan |>
+  print(n = Inf)
+
+# Check that the retention plan meets both business constraints.
+stopifnot(
+  nrow(retention_plan) <= retention_capacity,
+  all(retention_plan$expected_value > 0)
+)
+
+
+##### 5.3 Financial impact of the retention plan -------------------------------------------
+
+# We calculate the total expected incremental value of our recommendation.
+# We also calculate the expected number of churners among the selected
+# customers and how many of them we expect to retain.
+
+retention_summary <-
+  retention_plan |>
+  summarise(
+    customers_contacted = n(),
+    unused_capacity = retention_capacity - n(),
+    expected_churners = sum(.pred_churned),
+    expected_customers_retained = sum(expected_retention_probability),
+    expected_gross_value = sum(expected_gross_value),
+    total_retention_cost = n() * retention_cost,
+    total_expected_value = sum(expected_value)
+  )
+
+retention_summary |>
+  print(width = Inf)
+
+# The expected gross value is the estimated additional contribution margin
+# generated by preventing churn.
+# Subtracting the total cost of the retention efforts gives us the total
+# expected incremental value of the plan.
+
+# Expected net return relative to the cost of the retention efforts.
+retention_summary |>
+  mutate(
+    expected_roi = if_else(
+      total_retention_cost > 0,
+      total_expected_value / total_retention_cost * 100,
+      NA_real_
+    )
+  )
+
+
+##### 5.4 Comparison of targeting strategies ----------------------------------------------
+
+# In the previous parts we assessed how well the models identify customers
+# with the highest probability of churn. However, identifying the customers
+# most likely to churn does not necessarily maximize the financial value
+# of the retention plan.
+
+# We compare three strategies using the same number of contacted customers:
+# 1. Targeting based on expected incremental value.
+# 2. Targeting based on predicted churn probability.
+# 3. Random targeting.
+
+n_contact <- nrow(retention_plan)
+
+# Select the same number of customers based only on churn probability.
+probability_plan <-
+  retention_candidates |>
+  arrange(desc(.pred_churned), id) |>
+  slice_head(n = n_contact)
+
+# For random targeting, the expected value is the average expected value
+# across all customers multiplied by the number of customers contacted.
+# We calculate this directly rather than drawing a random sample.
+
+retention_comparison <-
+  tibble(
+    strategy = c(
+      "Expected value targeting",
+      "Churn probability targeting",
+      "Random targeting"
+    ),
+    customers_contacted = n_contact,
+    total_expected_value = c(
+      sum(retention_plan$expected_value),
+      sum(probability_plan$expected_value),
+      n_contact * mean(retention_candidates$expected_value)
+    )
+  )
+
+retention_comparison
+
+# Additional expected value generated by including the contribution
+# margin in the ranking instead of ranking by churn probability alone.
+
+sum(retention_plan$expected_value) -
+  sum(probability_plan$expected_value)
+
+# The other two strategies are benchmarks. They may include customers
+# with a negative expected value and are not necessarily feasible
+# recommendations under the conditions of the assignment.
+
+
+##### 5.5 Visualize the expected value of the retention plan -------------------------------
+
+# Similar to the gain and lift curves, we look at how the result changes
+# as we increase the number of customers contacted.
+# Here we use cumulative expected incremental value instead of gain.
+
+# Expected value targeting
+ev_curve <-
+  retention_candidates |>
+  arrange(desc(expected_value), id) |>
+  slice_head(n = retention_capacity) |>
+  mutate(
+    customers_contacted = row_number(),
+    cumulative_ev = cumsum(expected_value),
+    strategy = "Expected value targeting"
+  ) |>
+  select(customers_contacted, cumulative_ev, strategy)
+
+# Churn probability targeting
+probability_curve <-
+  retention_candidates |>
+  arrange(desc(.pred_churned), id) |>
+  slice_head(n = retention_capacity) |>
+  mutate(
+    customers_contacted = row_number(),
+    cumulative_ev = cumsum(expected_value),
+    strategy = "Churn probability targeting"
+  ) |>
+  select(customers_contacted, cumulative_ev, strategy)
+
+# Expected result of random targeting
+random_curve <-
+  tibble(
+    customers_contacted = seq_len(
+      min(retention_capacity, nrow(retention_candidates))
+    ),
+    cumulative_ev =
+      customers_contacted * mean(retention_candidates$expected_value),
+    strategy = "Random targeting"
+  )
+
+# Add the starting point: zero contacts generate zero incremental value.
+
+retention_curve <-
+  bind_rows(
+    tibble(
+      customers_contacted = 0,
+      cumulative_ev = 0,
+      strategy = c(
+        "Expected value targeting",
+        "Churn probability targeting",
+        "Random targeting"
+      )
+    ),
+    ev_curve,
+    probability_curve,
+    random_curve
+  ) |>
+  arrange(strategy, customers_contacted)
+
+# Plot the cumulative expected incremental value for each strategy.
+# The dotted vertical line shows the recommended number of contacts.
+# The horizontal dashed line represents the break-even point.
+
+retention_curve_plot <-
+  ggplot(
+    retention_curve,
+    aes(
+      x = customers_contacted,
+      y = cumulative_ev / 1000,
+      colour = strategy
+    )
+  ) +
+  geom_line(linewidth = 1) +
+  geom_hline(yintercept = 0, linetype = "dashed") +
+  geom_vline(
+    xintercept = n_contact,
+    linetype = "dotted"
+  ) +
+  geom_point(
+    data = retention_curve |>
+      filter(
+        strategy == "Expected value targeting",
+        customers_contacted == n_contact
+      ),
+    size = 3
+  ) +
+  scale_colour_manual(
+    values = c(
+      "Expected value targeting" = pal[4],
+      "Churn probability targeting" = pal[1],
+      "Random targeting" = pal[5]
+    )
+  ) +
+  labs(
+    x = "Number of customers contacted",
+    y = "Cumulative expected incremental value (EUR thousands)",
+    colour = NULL,
+    title = "Expected value of different retention strategies",
+    subtitle = "2026 assessment set; dotted line: recommended number of contacts"
+  ) +
+  theme_bw() +
+  theme(legend.position = "bottom")
+
+print(retention_curve_plot)
+
+
+##### 5.6 Sensitivity to retention effectiveness -------------------------------------------
+
+# The 30% success rate is an assumption given in the assignment.
+# In practice we do not know exactly how effective the retention efforts
+# will be, so we check how the recommendation changes if the success
+# rate is lower or higher than expected.
+
+# We calculate the expected value again and select the best customers
+# under each of the three scenarios.
+
+retention_sensitivity <-
+  map_dfr(
+    c(0.20, 0.30, 0.40),
+    function(success_rate) {
+      
+      scenario_plan <-
+        retention_candidates |>
+        mutate(
+          expected_value =
+            .pred_churned * value_if_retained * success_rate -
+            retention_cost
+        ) |>
+        arrange(desc(expected_value), id) |>
+        filter(expected_value > 0) |>
+        slice_head(n = retention_capacity)
+      
+      scenario_plan |>
+        summarise(
+          retention_success_rate = success_rate,
+          customers_contacted = n(),
+          expected_customers_retained =
+            sum(.pred_churned) * success_rate,
+          total_retention_cost = n() * retention_cost,
+          total_expected_value = sum(expected_value)
+        )
+    }
+  )
+
+retention_sensitivity |>
+  print(width = Inf)
+
+# The different success rates are hypothetical scenarios, not estimates
+# obtained from the churn model. The purpose is to show how sensitive
+# the financial recommendation is to this business assumption.
+
+
+##### 5.7 Implementation in 2027 ----------------------------------------------------------
+
+# The 2026 assessment set is used to demonstrate the retention planning
+# procedure. The customers selected above are not the actual customers
+# we recommend contacting in 2027.
+
+# After the course, Fabapalooza should:
+# 1. Retrain the finalized random forest workflow using all labelled
+#    observations from 2016 through 2026.
+# 2. Collect the predictor information for customers with 2027 contracts.
+# 3. Use the retrained model to predict churn at the end of 2027.
+# 4. Obtain updated estimates of the contribution margin if each customer
+#    renews for 2028.
+# 5. Calculate the expected incremental value of each retention effort.
+# 6. Rank customers by expected value and contact up to 100 customers
+#    with a positive expected value.
+
+# Important limitations:
+# The model predicts which customers are likely to churn, not which
+# customers can be persuaded to stay. Some customers may churn because
+# their business closes, in which case the retention effort may not help.
+
+# The expected value calculation depends on the reliability of the
+# predicted probabilities, the estimated contribution margins and the
+# assumption that 30% of contacted churners can be retained.
+
+# Customer characteristics and churn behaviour may also change over time.
+# Fabapalooza should monitor model performance and probability calibration
+# as new outcomes become available.
+
+# A randomized experiment with a treatment and control group could help
+# Fabapalooza estimate the actual effect of its retention efforts.
+
+# The 2027 data are not available, so we do not generate actual 2027
+# predictions or customer recommendations here.
 
