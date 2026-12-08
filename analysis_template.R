@@ -1313,28 +1313,24 @@ final_model_comparison
 
 final_fit <- fit_rf_analysis
 
+#outreach capacity (maximum of 100 companies for intervention)
+k <- 100
+
 ##### 4.3: Assess its predictions against the observed outcomes in the 2026 assessment set. ------------------------------------
 
 ###### 4.3.1 Get the predictions  ------------------------------------
 
 #get the predictions of the final model on the assessment set
-assessment_predictions <- bind_cols( #bind the columns together
-  #get the actual values
-  assessment_set, 
-  #get the predicted values
-  predict(final_fit, #use final fitted model
-          new_data = assessment_set, #predict the assessment set
-          type = "prob"),
-  #same but with classes
-  predict(final_fit,
-          new_data = assessment_set,
-          type = "class")
-)
+assessment_predictions <- augment(final_fit, new_data = assessment_set)
+
 
 #get the metrics on the assessment set
+assessment_metrics <- metric_set(
+  accuracy, kap, sens, spec, precision, f_meas, bal_accuracy, roc_auc, pr_auc, mn_log_loss
+)
+
 assessment_predictions %>% 
-  select(churn, .pred_churned, .pred_renewed, .pred_class) %>% 
-  head()
+  assessment_metrics(truth = churn, .pred_churned, estimate = .pred_class)
 #this works correctly, now we can get some metrics
 
 ######  4.3.2 Get some metrics ------------------------------------
@@ -1456,39 +1452,43 @@ top100_assessment <-
 top100_metrics <-
   assessment_predictions  %>% 
   summarise(
+    #get general information
     total_customers = n(),
     total_churners = sum(churn == "churned"),
-    
     customers_contacted = min(100, n()),
-    
-    churners_found = sum(
-      top100_assessment$churn == "churned"
-    ),
-    
-    # Percentage of all actual churners identified
-    gain = if_else(
-      total_churners > 0,
-      churners_found / total_churners * 100,
-      NA_real_
-    ),
-    
-    # Percentage of contacted customers who actually churned
-    precision = churners_found / customers_contacted * 100,
-    
-    # Percentage of all customers contacted
     targeting_depth = customers_contacted / total_customers * 100,
     
+    #model metrics
+    churners_found = sum(top100_assessment$churn == "churned"),
+    #percentage of all actual churners identified
+    gain = if_else(total_churners > 0,churners_found / total_churners * 100,NA_real_),
+    #percentage of contacted customers who actually churned
+    precision = churners_found / customers_contacted * 100,
     # Improvement over random selection
-    lift = gain / targeting_depth
+    lift = gain / targeting_depth,
+    
+    #random selection baseline
+    random_precision      = total_churners / total_customers * 100,
+    random_gain           = targeting_depth,
+    extra_churners_found  = churners_found - random_precision
   )
 
 top100_metrics
 #out of 1234 total customers and 323 actual churners, contacting the top 100 highest-risk customers with this final fitted model finds 58 churners
 #the targeting depth is 8.10%, meaning the 100 contacted customers represent 8.10% of the 1234 total customers
 #precision is 58%, so 58 out of the 100 customers we contact actually churn (compared to the overall random base churn rate of ~26.2%)
-#gain is 18.0%, meaning contacting these 100 customers captures 18.0% of all 323 churners in the dataset 
+#gain is 18.0%, meaning contacting these 100 customers captures 18.0% of all 323 churners in the test set 
 #lift is 2.22, meaning we find 2.22 times as many churners as random selection of 100 customers.
 #overall, reaching out to just 8.1% of customers captures nearly 18% of all churners at more than double the random hit rate
+
+# gain curve
+
+#quick version
+assessment_predictions %>% 
+  gain_curve(churn, .pred_churned) %>% 
+  autoplot()
+
+#neat version for presentation
 
 assessment_gain <-
   assessment_predictions  %>% 
@@ -1499,11 +1499,8 @@ assessment_gain <-
 
 ggplot(
   assessment_gain,
-  aes(
-    x = .percent_tested,
-    y = .percent_found
-  )
-) +
+  aes(x = .percent_tested,y = .percent_found)) +
+  scale_colour_manual(values = pal) +
   geom_line(
     colour = pal[5],
     linewidth = 1
@@ -1518,8 +1515,9 @@ ggplot(
   labs(
     x = "Percentage of customers targeted",
     y = "Percentage of churners identified",
-    title = "Random Forest Gain Curve: 2026 Assessment Set",
-    subtitle = "Dotted line represents the 100-customer intervention capacity"
+    title = "Random Forest Gain Curve",
+    subtitle = "Dotted line represents the 100-customer intervention capacity",
+    caption = "2026 Assessment Set"
   ) +
   theme_bw()
 
@@ -1534,7 +1532,7 @@ calibration_data <-
   assessment_predictions %>% 
   mutate(
     decile = ntile(.pred_churned, 10)
-  ) %>%
+  ) %>% 
   group_by(decile) %>% 
   summarise(
     customers = n(),
@@ -1550,6 +1548,7 @@ ggplot(
     y = observed_churn_rate
   )
 ) +
+  scale_colour_manual(values = pal) +
   geom_abline(linetype = "dashed") +
   geom_line(colour = pal[5]) +
   geom_point(size = 2) +
@@ -1557,8 +1556,9 @@ ggplot(
   labs(
     x = "Mean predicted churn probability",
     y = "Observed churn rate",
-    title = "Random Forest calibration: 2026 Assessment Set",
-    subtitle = "Dashed line represents perfect calibration"
+    title = "Random Forest calibration",
+    subtitle = "Dashed line represents perfect calibration",
+    caption = "2026 Assessment Set"
   ) +
   theme_bw()
 
@@ -1568,16 +1568,18 @@ ggplot(
 
 ##### 4.6 Confusion Matrix -------------------------------------------------
 
-assesment_conf_mat <- conf_mat(
-  assessment_predictions,
-  truth = churn,
-  estimate = .pred_class
-)
-
+assessment_predictions %>% 
+  conf_mat(truth = churn, estimate = .pred_class)
 #the model misses quite a lot of actual churners with only 67 true positives and 256 false negatives. 
 #FOR CLASS INTERPRETATIONS LOOK UP! (SENSITIVITY, F1, ACCURACY ETC.)
 
 #make ROC curve
+#quick version
+assessment_predictions %>% 
+  roc_curve(churn, .pred_churned) %>% 
+  autoplot()
+
+#neat version for the presentation
 roc_curve(
   assessment_predictions,
   truth = churn,
@@ -1586,12 +1588,83 @@ roc_curve(
   autoplot() +
   labs(
     title = "Random Forest ROC Curve",
-    subtitle = "2026 Assessment Set"
+    subtitle = "Dotted line represents random classifier",
+    caption = "2026 Assessment Set"
   ) +
+  scale_colour_manual(values = pal) +
   theme_bw()
 
 #The curve plots sensitivity (recall) against 1-specificity, solidly discriminating above random chance. 
 #Climbing away quite steeply at first, and levelling off gradually..
+
+#pr curve
+
+#quick version
+assessment_predictions %>% 
+  pr_curve(churn, .pred_churned) %>% 
+  autoplot()
+
+#more detailed version for presentation
+pr_curve(
+  assessment_predictions,
+  truth = churn,
+  .pred_churned
+) %>%
+  autoplot() +
+  geom_hline(
+    yintercept = top100_metrics$random_precision / 100,
+    linetype = "dotted",
+    colour = "grey45"
+  ) +
+  geom_point(
+    data = top100_metrics,
+    aes(x = churners_found / total_churners, y = precision / 100),
+    colour = "#D93025",
+    size = 3.5
+  ) +
+  geom_text(
+    data = top100_metrics,
+    aes(
+      x = churners_found / total_churners,
+      y = precision / 100,
+      label = sprintf("k = 100\n(58%% precision, 18%% recall)")
+    ),
+    hjust = -0.12,
+    vjust = -0.35,
+    size = 3.5,
+    colour = "#D93025",
+    fontface = "bold"
+  ) +
+  labs(
+    title = "Random Forest PR Curve",
+    subtitle = "Top-100 customer cutoff",
+    x = "Recall",
+    y = "Precision",
+    caption = "2026 Assessment Set"
+  ) +
+  theme_bw(base_size = 13)
+
+#The PR curve plots recall (% actual positives a classification model correctly identifies TP/(TP+FN))against precision.
+#On the righ hand side we see that precision lands on 26.2% of the assesment set, which equals the proportion of positive cases in the dataset.
+#At more strict probability thresholds, precision peaks at around 70-80% before dropping to 60%.If the threshold is tuned to catch 50% of all churners (recall = 0.5)
+#Roughly 1 in 2 flagged customers will actually churn (precision), which is nearly double the baseline rate of 26.2%. Pushing recall beyond 50% causes precision to 
+#steadily decline.
+#The red dot sits at the transition from noisy, high-precision left-tail to the flatter mid plateua, where out of 100 customers 58% churned, at 18% extra churners found.
+
+#lift curve
+assessment_predictions %>% 
+  lift_curve(churn, .pred_churned) %>% 
+  autoplot()
+
+
+#variable importance
+
+final_fit %>% 
+  extract_fit_parsnip() %>% 
+  vip(geom = "point", num_features = 12) +
+  theme_bw()
+
+#not as important, as focus is mostly on prediction.
 
 
 
