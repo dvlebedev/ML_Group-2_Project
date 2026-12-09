@@ -1284,6 +1284,7 @@ final_model_comparison <-
   arrange(cv_log_loss)
 
 
+
 ##### -------------------------------------------------------------------------------------
 ##### ---------------------------- Part 4: Evaluating the final models [Melle] ------------
 ##### -------------------------------------------------------------------------------------
@@ -1301,15 +1302,15 @@ fit_rf_analysis #random forest fit to full analysis set
 # Display the final comparison table.
 final_model_comparison
 
-# Based on the cross-validation results, Random Forest is selected as the final model.
-# Although XGBoost achieved slightly stronger overall predictive performance—indicated by
-# lower log-loss and higher ROC-AUC—Random Forest performed better on the metrics most
-# aligned with the business objective.
+#Based on the cross-validation results, Random Forest is selected as the final model.
+#Although XGBoost achieved slightly stronger overall predictive performance—indicated by
+#lower log-loss and higher ROC-AUC—Random Forest performed better on the metrics most
+#aligned with the business objective.
 #
-# Fabapalooza's primary goal is to retain customers likely to churn, subject to a maximum
-# outreach capacity of 100 customers. Because Random Forest delivers higher gain, lift, and
-# precision for targeted outreach—with only a small trade-off in overall predictive metrics—it
-# is the preferred choice.
+#Fabapalooza's primary goal is to retain customers likely to churn, subject to a maximum
+#outreach capacity of 100 customers. Because Random Forest delivers higher gain, lift, and
+#precision for targeted outreach—with only a small trade-off in overall predictive metrics—it
+#is the preferred choice.
 
 final_fit <- fit_rf_analysis
 
@@ -1468,9 +1469,9 @@ top100_metrics <-
     lift = gain / targeting_depth,
     
     #random selection baseline
-    random_precision      = total_churners / total_customers * 100,
+    random_precision      = total_churners / total_customers * 100, 
     random_gain           = targeting_depth,
-    extra_churners_found  = churners_found - random_precision
+    extra_churners_found  = churners_found - (customers_contacted * total_churners / total_customers)
   )
 
 top100_metrics
@@ -1665,8 +1666,6 @@ final_fit %>%
   theme_bw()
 
 #not as important, as focus is mostly on prediction.
-
-
 
 ########################################################################## 
 ##### -------------------------------------------------------------------------------------
